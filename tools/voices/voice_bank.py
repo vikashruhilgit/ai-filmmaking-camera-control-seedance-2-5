@@ -25,9 +25,14 @@ LIST = f"https://huggingface.co/api/models/{REPO}/tree/main/voice-donations?limi
 FILE = f"https://huggingface.co/{REPO}/resolve/main/"
 STEP = 0.01                     # seconds between readings
 LOW, HIGH = 60, 420             # Hz, the pitch range of adult and child speech
+BANDS = {"low": (0, 115), "mid": (115, 165), "high": (165, 999)}    # Hz; fixed, because most donated voices are low
 GROUPS = {"pitch": ("pitch_hz", ("low", "mid", "high")),
           "pace": ("bumps_per_s", ("slow", "mid", "fast")),
           "tone": ("pitch_spread_st", ("even", "mid", "lively"))}
+
+
+class Unclear(ValueError):
+    """The clip was read, but there isn't enough speech in it to measure."""
 
 
 def frames(x, size, hop):
@@ -66,6 +71,17 @@ def pitch(x, rate):
     return np.array(out)
 
 
+def pitch_again(x, rate):
+    """The same pitch by a different route: the note whose overtones add up strongest."""
+    f = frames(x, int(0.085 * rate), int(0.02 * rate))
+    level = np.sqrt((f ** 2).mean(axis=1))
+    f = f[level > np.percentile(level, 70)] * np.hanning(f.shape[1])
+    n = 16384
+    spec = np.log(np.abs(np.fft.rfft(f, n)) + 1e-6)
+    k = np.arange(int(LOW * n / rate), int(HIGH * n / rate))
+    return float(np.median(k[sum(spec[:, k * i] for i in range(1, 6)).argmax(axis=1)]) * rate / n)
+
+
 def loudness(x, rate):
     f = frames(x, int(0.03 * rate), int(STEP * rate))
     return 20 * np.log10(np.sqrt((f ** 2).mean(axis=1)) + 1e-6)
@@ -94,13 +110,14 @@ def measure(x, rate):
     top, quiet = np.percentile(db, 95), np.percentile(db, 5)
     talking = db > max(top - 25, quiet + 6)
     if len(p) < 50 or talking.sum() < 100:
-        raise ValueError("under a second of clear speech")
+        raise Unclear("under a second of clear speech")
     spec = (np.abs(np.fft.rfft(frames(x, 2048, 1024) * np.hanning(2048))) ** 2).mean(axis=0)
     hz = np.fft.rfftfreq(2048, 1 / rate)
     level = 10 * np.log10(spec + 1e-12)
     mid = np.median(p)
     return {"seconds": round(len(x) / rate, 1),
             "pitch_hz": round(float(mid), 1),
+            "pitch_again_hz": round(pitch_again(x, rate), 1),
             "pitch_spread_st": round(float(12 * np.log2(np.percentile(p, 90) / np.percentile(p, 10))), 1),
             "bumps_per_s": round(float(bumps(db, top - 25) / (talking.sum() * STEP)), 2),
             "talking": round(float(talking.mean()), 2),
@@ -119,6 +136,8 @@ def problems(m):
         out.append("muffled")
     if m["talking"] < 0.4:
         out.append("mostly silence")
+    if not 0.77 < m["pitch_hz"] / m["pitch_again_hz"] < 1.3:
+        out.append("pitch unsure")
     return out
 
 
@@ -146,6 +165,8 @@ def one(path):
     try:
         m = measure(*read_wav(get(FILE + path)))
         return {"voice": name, "listen": FILE + path, **m, "problems": problems(m)}
+    except Unclear as e:
+        return {"voice": name, "listen": FILE + path, "error": str(e), "unclear": True}
     except Exception as e:      # one bad clip must be reported, not stop the other 227
         return {"voice": name, "listen": FILE + path, "error": f"{type(e).__name__}: {e}"}
 
@@ -162,12 +183,12 @@ def run(out, only=None):
     json.dump({"source": f"https://huggingface.co/{REPO}", "licence": "CC0 (voice-donations)", "voices": rows}, open(out, "w"), indent=1)
     print(f"{len(rows) - len(bad)} of {len(rows)} voices measured; {sum(not r.get('problems') for r in rows if r not in bad)} clean")
     for r in bad:
-        print(f"MISS  {r['voice']}: {r['error']}")
-    return 1 if bad else 0
+        print(f"{'skip' if r.get('unclear') else 'MISS'}  {r['voice']}: {r['error']}")
+    return 1 if any(not r.get("unclear") for r in bad) or len(bad) > 0.05 * len(rows) else 0
 
 
 def pick(rows, want, n=5, include_all=False):
-    """Voices in the wanted third of the bank, nearest that third's middle first."""
+    """Voices that fit, nearest the middle of what was asked. Pitch uses fixed bands; pace and tone use thirds of the bank."""
     rows = [r for r in rows if "error" not in r]
     usable = [r for r in rows if include_all or not r["problems"]]
     score = {r["voice"]: 0.0 for r in usable}
@@ -177,6 +198,13 @@ def pick(rows, want, n=5, include_all=False):
         third = words.index(word)
         for r in usable:
             if r["voice"] not in score:
+                continue
+            if what == "pitch":
+                lo, hi = BANDS[word]
+                if lo <= r[key] < hi:
+                    score[r["voice"]] += abs(r[key] - (lo + hi) / 2) / 1000
+                else:
+                    del score[r["voice"]]
                 continue
             place = (np.searchsorted(order, r[key], "left") + np.searchsorted(order, r[key], "right")) / 2 / len(order)
             if not third / 3 <= place <= (third + 1) / 3:

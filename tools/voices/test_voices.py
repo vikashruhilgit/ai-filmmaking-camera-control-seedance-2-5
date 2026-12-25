@@ -41,6 +41,8 @@ flat, lively = v.measure(voice(150), RATE), v.measure(voice(150, swing=5), RATE)
 ok("a flat voice has no pitch range", flat["pitch_spread_st"] < 0.5, flat["pitch_spread_st"])
 ok("a lively voice has a wide one", 8 < lively["pitch_spread_st"] < 10.5, lively["pitch_spread_st"])
 ok("a clean clip has no problems", v.problems(flat) == [], str(v.problems(flat)))
+ok("two ways of reading pitch agree", all(abs(v.pitch_again(voice(h), RATE) / h - 1) < 0.03 for h in (100, 150, 220)))
+ok("pitch is unsure when they don't", "pitch unsure" in v.problems({**flat, "pitch_again_hz": flat["pitch_hz"] * 2}))
 ok("noise is caught", "background noise" in v.problems(v.measure(voice(150, noise=0.03), RATE)))
 ok("distortion is caught", "distorted" in v.problems(v.measure(np.clip(voice(150) * 4, -1, 1), RATE)))
 ok("a muffled clip is caught", "muffled" in v.problems(v.measure(voice(150, cut=3000, noise=0.00001), RATE)))
@@ -59,16 +61,21 @@ x, rate = v.read_wav(b.getvalue())
 ok("a sound file is read back", rate == RATE and abs(v.measure(x, rate)["pitch_hz"] - 200) < 4)
 
 rows = [{"voice": f"{i:02}", "pitch_hz": 100 + i * 5, "bumps_per_s": 3 + (i % 5) / 2, "pitch_spread_st": 5, "problems": []} for i in range(30)]
-rows[3]["problems"] = ["muffled"]
+rows[1]["problems"] = ["muffled"]
 rows.append({"voice": "xx", "error": "broken"})
 got, total = v.pick(rows, {"pitch": "low"}, 50)
-ok("low picks only the low third", {r["voice"] for r in got} == {f"{i:02}" for i in range(10)} - {"03"}, total)
+ok("low means under 115 Hz, not the lowest third", {r["voice"] for r in got} == {"00", "02"}, total)
 ok("noisy ones come back when asked", v.pick(rows, {"pitch": "low"}, 50, True)[1] == total + 1)
 both = v.pick(rows, {"pitch": "high", "pace": "slow"}, 50)[0]
-ok("two choices must both hold", both and all(r["pitch_hz"] >= 200 and r["bumps_per_s"] <= 3.5 for r in both))
+ok("two choices must both hold", both and all(r["pitch_hz"] >= 165 and r["bumps_per_s"] <= 3.5 for r in both))
 keep = v.get
 v.get = lambda url: b"not a sound"
 ok("a broken clip is reported, not hidden", "error" in v.one("a/b.wav"))
+v.get = lambda url: silent.getvalue()
+silent = io.BytesIO()
+with wave.open(silent, "wb") as w:
+    w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE), w.writeframes(bytes(RATE * 6))
+ok("a clip with no speech is skipped, not a failure", v.one("a/b.wav").get("unclear") is True)
 v.get = keep
 print(f"\n{ran - bad} ok, {bad} failed")
 sys.exit(bool(bad))
