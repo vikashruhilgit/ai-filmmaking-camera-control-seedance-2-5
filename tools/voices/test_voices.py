@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Tests for voice_bank.py, on made-up sounds whose answers are known. No internet."""
+import io
+import sys
+import wave
+
+import numpy as np
+
+import voice_bank as v
+
+RATE, bad, ran = 24000, 0, 0
+
+
+def ok(name, cond, note=""):
+    global bad, ran
+    ran += 1
+    bad += not cond
+    print(("ok    " if cond else "FAIL  ") + name + (f"  [{note}]" if note else ""))
+
+
+def voice(hz, per_s=4, secs=6, noise=0.0005, swing=0, weak_first=False, cut=None):
+    """A buzz with voice-like overtones, in `per_s` bursts a second."""
+    t = np.arange(int(secs * RATE)) / RATE
+    f = hz * 2 ** (swing / 12 * np.sin(2 * np.pi * 0.5 * t))
+    ph = 2 * np.pi * np.cumsum(f) / RATE
+    x = sum(np.sin(k * ph) / k * (0.1 if weak_first and k == 1 else 1) for k in range(1, int((cut or 9000) / hz)))
+    x = x * (0.03 + 0.97 * np.sin(np.pi * per_s * t) ** 2)
+    x[: RATE // 2] = 0
+    return x / np.abs(x).max() * 0.6 + np.random.default_rng(1).normal(0, noise, len(t))
+
+
+for hz in (80, 110, 160, 220, 320):
+    m = v.measure(voice(hz), RATE)
+    ok(f"pitch {hz} Hz is read within 2%", abs(m["pitch_hz"] / hz - 1) < 0.02, m["pitch_hz"])
+m = v.measure(voice(120, weak_first=True), RATE)
+ok("a weak lowest note doesn't double the pitch", abs(m["pitch_hz"] - 120) < 3, m["pitch_hz"])
+for n in (3, 5, 7):
+    m = v.measure(voice(150, per_s=n), RATE)
+    ok(f"{n} bursts a second are counted", abs(m["bumps_per_s"] - n) < 0.15 * n + 0.3, m["bumps_per_s"])
+flat, lively = v.measure(voice(150), RATE), v.measure(voice(150, swing=5), RATE)
+ok("a flat voice has no pitch range", flat["pitch_spread_st"] < 0.5, flat["pitch_spread_st"])
+ok("a lively voice has a wide one", 8 < lively["pitch_spread_st"] < 10.5, lively["pitch_spread_st"])
+ok("a clean clip has no problems", v.problems(flat) == [], str(v.problems(flat)))
+ok("noise is caught", "background noise" in v.problems(v.measure(voice(150, noise=0.03), RATE)))
+ok("distortion is caught", "distorted" in v.problems(v.measure(np.clip(voice(150) * 4, -1, 1), RATE)))
+ok("a muffled clip is caught", "muffled" in v.problems(v.measure(voice(150, cut=3000, noise=0.00001), RATE)))
+for name, x in (("silence", np.zeros(RATE * 5)), ("plain noise", np.random.default_rng(2).normal(0, 0.1, RATE * 5))):
+    try:
+        v.measure(x, RATE)
+        ok(f"{name} is refused, not measured", False)
+    except ValueError:
+        ok(f"{name} is refused, not measured", True)
+
+b = io.BytesIO()
+with wave.open(b, "wb") as w:
+    w.setnchannels(2), w.setsampwidth(2), w.setframerate(RATE)
+    w.writeframes((np.column_stack([voice(200)] * 2) * 32767).astype("<i2").tobytes())
+x, rate = v.read_wav(b.getvalue())
+ok("a sound file is read back", rate == RATE and abs(v.measure(x, rate)["pitch_hz"] - 200) < 4)
+
+rows = [{"voice": f"{i:02}", "pitch_hz": 100 + i * 5, "bumps_per_s": 3 + (i % 5) / 2, "pitch_spread_st": 5, "problems": []} for i in range(30)]
+rows[3]["problems"] = ["muffled"]
+rows.append({"voice": "xx", "error": "broken"})
+got, total = v.pick(rows, {"pitch": "low"}, 50)
+ok("low picks only the low third", {r["voice"] for r in got} == {f"{i:02}" for i in range(10)} - {"03"}, total)
+ok("noisy ones come back when asked", v.pick(rows, {"pitch": "low"}, 50, True)[1] == total + 1)
+both = v.pick(rows, {"pitch": "high", "pace": "slow"}, 50)[0]
+ok("two choices must both hold", both and all(r["pitch_hz"] >= 200 and r["bumps_per_s"] <= 3.5 for r in both))
+keep = v.get
+v.get = lambda url: b"not a sound"
+ok("a broken clip is reported, not hidden", "error" in v.one("a/b.wav"))
+v.get = keep
+print(f"\n{ran - bad} ok, {bad} failed")
+sys.exit(bool(bad))
