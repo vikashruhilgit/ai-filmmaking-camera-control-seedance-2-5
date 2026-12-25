@@ -57,10 +57,10 @@ b = io.BytesIO()
 with wave.open(b, "wb") as w:
     w.setnchannels(2), w.setsampwidth(2), w.setframerate(RATE)
     w.writeframes((np.column_stack([voice(200)] * 2) * 32767).astype("<i2").tobytes())
-x, rate = v.read_wav(b.getvalue())
+x, rate = v.read_sound(b.getvalue())
 ok("a sound file is read back", rate == RATE and abs(v.measure(x, rate)["pitch_hz"] - 200) < 4)
 
-rows = [{"voice": f"{i:02}", "pitch_hz": 100 + i * 5, "bumps_per_s": 3 + (i % 5) / 2, "pitch_spread_st": 5, "problems": []} for i in range(30)]
+rows = [{"bank": "vctk", "gender": "FM"[i % 2], "accent": "Scottish  Edinburgh" if i < 4 else "Indian", "voice": f"{i:02}", "pitch_hz": 100 + i * 5, "bumps_per_s": 3 + (i % 5) / 2, "pitch_spread_st": 5, "problems": []} for i in range(30)]
 rows[1]["problems"] = ["muffled"]
 rows.append({"voice": "xx", "error": "broken"})
 got, total = v.pick(rows, {"pitch": "low"}, 50)
@@ -68,14 +68,27 @@ ok("low means under 115 Hz, not the lowest third", {r["voice"] for r in got} == 
 ok("noisy ones come back when asked", v.pick(rows, {"pitch": "low"}, 50, True)[1] == total + 1)
 both = v.pick(rows, {"pitch": "high", "pace": "slow"}, 50)[0]
 ok("two choices must both hold", both and all(r["pitch_hz"] >= 165 and r["bumps_per_s"] <= 3.5 for r in both))
+ok("accent and gender narrow the choice", {r["voice"] for r in v.pick(rows, {}, 50, True, "vctk", "scottish", "F")[0]} == {"00", "02"})
+ok("an unlabelled voice never claims an accent", v.pick([{**rows[0], "accent": "", "bank": "donated"}], {}, 5, accent="Scottish")[1] == 0)
+lab = v.vctk_labels("ID  AGE  GENDER  ACCENTS  REGION COMMENTS \np225  23  F    English    Southern  England\np248  23  F    Indian  \n")
+ok("vctk labels are read, with or without a region", lab == {"p225": {"age": 23, "gender": "F", "accent": "English Southern England"}, "p248": {"age": 23, "gender": "F", "accent": "Indian"}})
+lab = v.zero_labels("| Name | File Name | Accent | Source |\n| --- | --- | --- | --- |\n| [A](u) | a_b.flac.flac | American, Texas | [T](u) |\n| [C](u) | c.flac | Dutch | [T](u) |\n")
+ok("voice-zero labels are read, even a doubled ending", lab == {"a_b": {"accent": "American, Texas"}, "c": {"accent": "Dutch"}})
+try:
+    import soundfile
+    f = io.BytesIO()
+    soundfile.write(f, voice(200), RATE, format="FLAC")
+    ok("a flac file is read back", abs(v.measure(*v.read_sound(f.getvalue()))["pitch_hz"] - 200) < 4)
+except ImportError:
+    print("skip  flac reading: tested on GitHub, where voice-zero is measured")
 keep = v.get
 v.get = lambda url: b"not a sound"
-ok("a broken clip is reported, not hidden", "error" in v.one("a/b.wav"))
+ok("a broken clip is reported, not hidden", "error" in v.one({"voice": "a", "bank": "donated", "listen": "x"}))
 v.get = lambda url: silent.getvalue()
 silent = io.BytesIO()
 with wave.open(silent, "wb") as w:
     w.setnchannels(1), w.setsampwidth(2), w.setframerate(RATE), w.writeframes(bytes(RATE * 6))
-ok("a clip with no speech is skipped, not a failure", v.one("a/b.wav").get("unclear") is True)
+ok("a clip with no speech is skipped, not a failure", v.one({"voice": "a", "bank": "donated", "listen": "x"}).get("unclear") is True)
 v.get = keep
 print(f"\n{ran - bad} ok, {bad} failed")
 sys.exit(bool(bad))

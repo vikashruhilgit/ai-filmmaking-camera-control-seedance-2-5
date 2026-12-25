@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Measure the donated voices online, and pick a few for a character.
+"""Measure free voice banks online, and pick a few for a character.
 
   python3 voice_bank.py measure OUT.json [--only NAME,NAME]   reads each clip into memory, saves only numbers
   python3 voice_bank.py pick LIST.json [--pitch low|mid|high] [--pace slow|mid|fast]
-                                       [--tone even|mid|lively] [-n 5] [--all]
+                                       [--tone even|mid|lively] [--bank NAME] [--accent WORD]
+                                       [--gender F|M] [-n 5] [--all]
 
-Voices: Kyutai's voice donations, CC0, https://huggingface.co/kyutai/tts-voices
+Banks: donated (Kyutai's volunteers, CC0), vctk (CC BY 4.0, credit needed), voice-zero (audiobook readers, CC0).
+Only vctk states age and gender; vctk and voice-zero state accent, and voice-zero's is partly guesswork.
 The numbers can't tell age, accent, warmth or whether someone is a man or a woman. A person picks by ear.
 Pace is a count of loudness bumps, about one per syllable: good for ranking voices, not an exact speed.
 """
@@ -13,6 +15,8 @@ import argparse
 import concurrent.futures
 import io
 import json
+import os
+import re
 import sys
 import time
 import urllib.request
@@ -20,9 +24,12 @@ import wave
 
 import numpy as np
 
-REPO = "kyutai/tts-voices"
-LIST = f"https://huggingface.co/api/models/{REPO}/tree/main/voice-donations?limit=1000"
-FILE = f"https://huggingface.co/{REPO}/resolve/main/"
+HF = "https://huggingface.co/kyutai/tts-voices/resolve/main/"
+HF_LIST = "https://huggingface.co/api/models/kyutai/tts-voices/tree/main/{}?limit=1000"
+ZERO = "https://raw.githubusercontent.com/OwenTyme/voice-zero/490cfbee850a6d409076f477c766f567000a79b6/voices/"
+ZERO_LIST = "https://api.github.com/repos/OwenTyme/voice-zero/contents/voices?ref=490cfbee850a6d409076f477c766f567000a79b6"
+VCTK_INFO = "https://raw.githubusercontent.com/seahore/PPG-GradVC/a2eda7d1428fd5aafff724e4cdd57a5e395c9a39/resources/filelists/vctk/speaker-info.txt"
+BANKS = {"donated": "CC0", "vctk": "CC BY 4.0: credit the VCTK Corpus, University of Edinburgh", "voice-zero": "CC0"}
 STEP = 0.01                     # seconds between readings
 LOW, HIGH = 60, 420             # Hz, the pitch range of adult and child speech
 BANDS = {"low": (0, 115), "mid": (115, 165), "high": (165, 999)}    # Hz; fixed, because most donated voices are low
@@ -144,7 +151,10 @@ def problems(m):
 def get(url, tries=4):
     for i in range(tries):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "voice-list"}), timeout=30) as r:
+            head = {"User-Agent": "voice-list"}
+            if url.startswith("https://api.github.com/") and os.environ.get("GITHUB_TOKEN"):
+                head["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+            with urllib.request.urlopen(urllib.request.Request(url, headers=head), timeout=30) as r:
                 return r.read()
         except OSError:
             if i == tries - 1:
@@ -152,7 +162,11 @@ def get(url, tries=4):
             time.sleep(2 ** i)
 
 
-def read_wav(data):
+def read_sound(data):
+    if data[:4] == b"fLaC":
+        import soundfile
+        x, rate = soundfile.read(io.BytesIO(data), always_2d=True)
+        return x.mean(axis=1), rate
     with wave.open(io.BytesIO(data)) as w:
         if w.getsampwidth() != 2:
             raise ValueError("not 16-bit")
@@ -160,37 +174,74 @@ def read_wav(data):
         return x, w.getframerate()
 
 
-def one(path):
-    name = path.rsplit("/", 1)[-1][:-4]
+def vctk_labels(text):
+    """ID AGE GENDER ACCENT REGION rows; some have no region."""
+    out = {}
+    for line in text.splitlines()[1:]:
+        w = line.split()
+        if len(w) >= 4 and w[1].isdigit():
+            out[w[0]] = {"age": int(w[1]), "gender": w[2], "accent": " ".join(w[3:])}
+    return out
+
+
+def zero_labels(text):
+    """The accent column of Voice-Zero's table, by file name."""
+    return {m[1].split(".")[0]: {"accent": m[2].strip()}
+            for m in re.finditer(r"^\|[^|]*\|\s*([^|\s]+\.flac)\s*\|([^|]*)\|", text, re.M)}
+
+
+def voices():
+    """Every voice in every bank: where to hear it, and what its bank says about the person."""
+    out = []
+    for bank, folder in (("donated", "voice-donations"), ("vctk", "vctk")):
+        info = vctk_labels(get(VCTK_INFO).decode()) if bank == "vctk" else {}
+        for f in json.loads(get(HF_LIST.format(folder))):
+            name = f["path"].rsplit("/", 1)[-1]
+            if name.endswith(".wav") and "_enhanced" not in name:
+                name = name[:-4].replace("_023", "") if bank == "vctk" else name[:-4]
+                out.append({"voice": name, "bank": bank, "listen": HF + f["path"],
+                            **info.get(name, info.get(name.lstrip("p"), {}))})
+    info = zero_labels(get(ZERO + "README.md").decode())    # its table misspells some names, so the files decide
+    for f in json.loads(get(ZERO_LIST)):
+        if f["name"].endswith(".flac"):
+            name = f["name"][:-5]
+            out.append({"voice": name, "bank": "voice-zero", "listen": ZERO + f["name"], **info.get(name, {})})
+    return out
+
+
+def one(v):
     try:
-        m = measure(*read_wav(get(FILE + path)))
-        return {"voice": name, "listen": FILE + path, **m, "problems": problems(m)}
+        m = measure(*read_sound(get(v["listen"])))
+        return {**v, **m, "problems": problems(m)}
     except Unclear as e:
-        return {"voice": name, "listen": FILE + path, "error": str(e), "unclear": True}
-    except Exception as e:      # one bad clip must be reported, not stop the other 227
-        return {"voice": name, "listen": FILE + path, "error": f"{type(e).__name__}: {e}"}
+        return {**v, "error": str(e), "unclear": True}
+    except Exception as e:      # one bad clip must be reported, not stop the others
+        return {**v, "error": f"{type(e).__name__}: {e}"}
 
 
 def run(out, only=None):
-    paths = sorted(x["path"] for x in json.loads(get(LIST)) if x["path"].endswith(".wav") and "_enhanced" not in x["path"])
-    if only:
-        paths = [p for p in paths if p.rsplit("/", 1)[-1][:-4] in only]
-    if not paths:
+    todo = [v for v in voices() if not only or v["voice"] in only]
+    if not todo:
         sys.exit("MISS  no voices found")
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
-        rows = list(pool.map(one, paths))
+        rows = list(pool.map(one, todo))
+    json.dump({"banks": BANKS, "voices": rows}, open(out, "w"), indent=1)
     bad = [r for r in rows if "error" in r]
-    json.dump({"source": f"https://huggingface.co/{REPO}", "licence": "CC0 (voice-donations)", "voices": rows}, open(out, "w"), indent=1)
-    print(f"{len(rows) - len(bad)} of {len(rows)} voices measured; {sum(not r.get('problems') for r in rows if r not in bad)} clean")
+    for bank in BANKS:
+        mine = [r for r in rows if r["bank"] == bank]
+        read = [r for r in mine if "error" not in r]
+        print(f"{bank}: {len(read)} of {len(mine)} voices measured; {sum(not r['problems'] for r in read)} clean")
     for r in bad:
         print(f"{'skip' if r.get('unclear') else 'MISS'}  {r['voice']}: {r['error']}")
     return 1 if any(not r.get("unclear") for r in bad) or len(bad) > 0.05 * len(rows) else 0
 
 
-def pick(rows, want, n=5, include_all=False):
+def pick(rows, want, n=5, include_all=False, bank=None, accent=None, gender=None):
     """Voices that fit, nearest the middle of what was asked. Pitch uses fixed bands; pace and tone use thirds of the bank."""
     rows = [r for r in rows if "error" not in r]
-    usable = [r for r in rows if include_all or not r["problems"]]
+    usable = [r for r in rows if (include_all or not r["problems"]) and (not bank or r["bank"] == bank)
+              and (not accent or accent.lower() in r.get("accent", "").lower())
+              and (not gender or r.get("gender") == gender)]
     score = {r["voice"]: 0.0 for r in usable}
     for what, word in want.items():
         key, words = GROUPS[what]
@@ -225,19 +276,23 @@ def main():
     b.add_argument("list")
     for what, (_, words) in GROUPS.items():
         b.add_argument(f"--{what}", choices=words)
+    b.add_argument("--bank", choices=list(BANKS))
+    b.add_argument("--accent", help="only voices whose bank states this accent")
+    b.add_argument("--gender", choices=("F", "M"), help="only vctk states this")
     b.add_argument("-n", type=int, default=5)
     b.add_argument("--all", action="store_true", help="include noisy or muffled clips")
     o = ap.parse_args()
     if o.cmd == "measure":
         return run(o.out, o.only)
     want = {w: getattr(o, w) for w in GROUPS if getattr(o, w)}
-    got, total = pick(json.load(open(o.list))["voices"], want, o.n, o.all)
+    got, total = pick(json.load(open(o.list))["voices"], want, o.n, o.all, o.bank, o.accent, o.gender)
     if not got:
         print("MISS  no voice fits all of that; drop one choice")
         return 1
     print(f"{total} fit; showing {len(got)}. Listen before choosing: numbers can't hear age, accent or warmth.")
     for r in got:
-        print(f"{r['voice']}  pitch {r['pitch_hz']:.0f} Hz, pace {r['bumps_per_s']:.1f}, tone range {r['pitch_spread_st']:.0f}"
+        said = ", ".join(str(r[k]) for k in ("gender", "age", "accent") if k in r)
+        print(f"{r['voice']} ({r['bank']}{': ' + said if said else ''})  pitch {r['pitch_hz']:.0f} Hz, pace {r['bumps_per_s']:.1f}, tone range {r['pitch_spread_st']:.0f}"
               + (f"  ({', '.join(r['problems'])})" if r["problems"] else "") + f"\n      {r['listen']}")
     return 0
 
